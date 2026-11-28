@@ -1,6 +1,6 @@
 /** Shared JSON-shaped types for FPL tools (aliases, not interfaces). */
 
-export type FplAuthMode = "session" | "password_login" | "mock";
+export type FplAuthMode = "session" | "password_login" | "public_entry" | "mock";
 
 export type SquadPlayer = {
   elementId: number;
