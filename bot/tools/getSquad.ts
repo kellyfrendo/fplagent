@@ -7,8 +7,9 @@ export default defineTool({
   description: prompt`
     Read Kelly's current FPL squad and team status (bank, free transfers,
     captain, picks). Prefer this before proposing transfers or lineup changes.
-    With FPL_ENTRY_ID set, returns live public picks even without a session
-    cookie (source public_entry; FT may be unavailable). Uses mock only when
+    With FPL_ENTRY_ID set, returns live public picks even without private
+    auth (source public_entry; FT may be unavailable). my-team (bank/FT)
+    needs FPL_API_TOKEN or a working session cookie. Uses mock only when
     entry id and auth are both missing or public fetch fails.
   `,
   inputSchema: z.object({}),

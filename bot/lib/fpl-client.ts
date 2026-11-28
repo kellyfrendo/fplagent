@@ -4,16 +4,28 @@
  * Auth approach (prefer HTTP over browser automation):
  * - Public reads: GET /api/bootstrap-static/, GET /api/fixtures/,
  *   GET /api/entry/{entryId}/, GET /api/entry/{entryId}/event/{eventId}/picks/
- * - Private squad: GET /api/my-team/{entryId}/ needs a logged-in session cookie
- * - Credentials: FPL_EMAIL + FPL_PASSWORD (optional FPL_ENTRY_ID, FPL_SESSION_COOKIE)
- * - Login attempt: POST users.premierleague.com/accounts/login/ then reuse cookies
- * - Squad read: prefer my-team when a session cookie works; otherwise if
- *   FPL_ENTRY_ID is set, build SquadStatus from public entry + event picks
+ * - Private squad: GET /api/my-team/{entryId}/ needs auth. As of 2025/26 FPL
+ *   prefers `x-api-authorization: Bearer <JWT>` (PingOne). Cookie-only
+ *   requests often 403 with "Authentication credentials were not provided."
+ * - Credentials (never paste into chat):
+ *   - Preferred: FPL_API_TOKEN = JWT from DevTools Request Headers
+ *     `x-api-authorization` on a logged-in `/api/me/` or `/api/my-team/...`
+ *     call (strip optional leading `Bearer `). Token ~8h TTL.
+ *   - Also: FPL_SESSION_COOKIE = Cookie header value, or a bare JWT.
+ *     Cookie names that matter when copying: `pl_profile`, `pl_session`,
+ *     `sessionid`, `csrftoken` (legacy). Prefer a string that includes
+ *     session-like names (`pl_`, `session`). `/api/me/` returning 200 is
+ *     NOT proof of auth — unauthenticated `/api/me/` is 200 with
+ *     `player: null`.
+ *   - Fallback: FPL_EMAIL + FPL_PASSWORD (often SSO-blocked).
+ *   - Optional: FPL_ENTRY_ID for public_entry fallback and apply target.
+ * - Squad read: prefer my-team when auth works; otherwise if FPL_ENTRY_ID
+ *   is set, build SquadStatus from public entry + event picks
  *   (source "public_entry"). Mock only when that path is also unavailable.
- * - Never prompt the user to paste a password.
+ * - Never prompt the user to paste a password or real cookie/token.
  *
  * Writes (apply): POST /api/my-team/{entryId}/ only after an explicit approval
- * token match. Apply still needs real auth (session cookie or password login).
+ * token match. Apply still needs real auth (bearer and/or session cookie).
  * Eval sessions and missing credentials never hit the network write.
  */
 
@@ -27,9 +39,19 @@ import type {
 } from "./fpl-types.js";
 
 const FPL_API = "https://fantasy.premierleague.com/api";
+const FPL_ORIGIN = "https://fantasy.premierleague.com";
 const FPL_LOGIN = "https://users.premierleague.com/accounts/login/";
 const UA =
-  "fpl-manager/0.1 (+agent-sdk; local assistive use; low frequency)";
+  "Mozilla/5.0 (compatible; fpl-manager/0.1; +agent-sdk; local assistive use)";
+
+/** Cookie name fragments that usually matter for FPL session auth. */
+const SESSION_COOKIE_HINTS = [
+  "pl_profile",
+  "pl_session",
+  "sessionid",
+  "csrftoken",
+  "global_sso_id",
+] as const;
 
 type Bootstrap = {
   events: Array<{
@@ -97,24 +119,163 @@ function env(name: string): string | undefined {
   return v && v.trim() ? v.trim() : undefined;
 }
 
+/** Strip wrapping quotes/newlines and accidental `Cookie:` / `Bearer ` prefixes. */
+function normalizeSecretValue(raw: string): string {
+  let v = raw.trim();
+  if (
+    (v.startsWith('"') && v.endsWith('"')) ||
+    (v.startsWith("'") && v.endsWith("'"))
+  ) {
+    v = v.slice(1, -1).trim();
+  }
+  v = v.replace(/^\uFEFF/, "").replace(/[\r\n]+/g, "").trim();
+  if (/^cookie\s*:/i.test(v)) {
+    v = v.replace(/^cookie\s*:/i, "").trim();
+  }
+  return v;
+}
+
+function looksLikeJwt(value: string): boolean {
+  const v = value.replace(/^Bearer\s+/i, "").trim();
+  // Compact JWT: header.payload.signature (base64url).
+  return /^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(v);
+}
+
+function normalizeBearerToken(raw: string | undefined): string | null {
+  if (!raw) return null;
+  let v = normalizeSecretValue(raw);
+  if (/^authorization\s*:/i.test(v)) {
+    v = v.replace(/^authorization\s*:/i, "").trim();
+  }
+  if (/^x-api-authorization\s*:/i.test(v)) {
+    v = v.replace(/^x-api-authorization\s*:/i, "").trim();
+  }
+  v = v.replace(/^Bearer\s+/i, "").trim();
+  return v || null;
+}
+
+function normalizeCookieHeader(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const v = normalizeSecretValue(raw);
+  // Bare JWT pasted into FPL_SESSION_COOKIE — treat as bearer, not Cookie.
+  if (looksLikeJwt(v)) return null;
+  return v || null;
+}
+
+/** Prefer JWTs from known session-like cookie values when present. */
+function extractBearerFromCookie(cookie: string): string | null {
+  for (const part of cookie.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    const name = part.slice(0, eq).trim().toLowerCase();
+    let value = part.slice(eq + 1).trim();
+    try {
+      value = decodeURIComponent(value);
+    } catch {
+      // keep raw
+    }
+    const sessionLike =
+      SESSION_COOKIE_HINTS.some((h) => name.includes(h.toLowerCase())) ||
+      name.includes("session") ||
+      name.includes("pl_");
+    if (!sessionLike && !looksLikeJwt(value)) continue;
+    const token = normalizeBearerToken(value);
+    if (token && looksLikeJwt(token)) return token;
+  }
+  return null;
+}
+
+type AuthMaterial = {
+  cookie: string | null;
+  bearer: string | null;
+};
+
+function resolveAuthMaterialFromEnv(): AuthMaterial {
+  const tokenEnv = normalizeBearerToken(env("FPL_API_TOKEN"));
+  const sessionRaw = env("FPL_SESSION_COOKIE");
+  const cookie = normalizeCookieHeader(sessionRaw);
+  let bearer = tokenEnv;
+  if (!bearer && sessionRaw) {
+    const normalized = normalizeSecretValue(sessionRaw);
+    if (looksLikeJwt(normalized)) {
+      bearer = normalizeBearerToken(normalized);
+    } else if (cookie) {
+      bearer = extractBearerFromCookie(cookie);
+    }
+  }
+  return { cookie, bearer };
+}
+
+/** Safe diagnostics — never include cookie/token contents. */
+function authDiagNote(auth: AuthMaterial): string {
+  const parts: string[] = [];
+  if (auth.cookie) {
+    const lower = auth.cookie.toLowerCase();
+    parts.push(`cookieLen=${auth.cookie.length}`);
+    parts.push(`hasSessionSubstr=${lower.includes("session")}`);
+    parts.push(`hasPlSubstr=${lower.includes("pl_")}`);
+    const named = SESSION_COOKIE_HINTS.filter((h) =>
+      lower.includes(h.toLowerCase()),
+    );
+    if (named.length) parts.push(`cookieHints=${named.join(",")}`);
+  } else {
+    parts.push("cookie=absent");
+  }
+  if (auth.bearer) {
+    parts.push(`bearerLen=${auth.bearer.length}`);
+    parts.push(`bearerLooksJwt=${looksLikeJwt(auth.bearer)}`);
+  } else {
+    parts.push("bearer=absent");
+  }
+  return parts.join(" ");
+}
+
 function hasPasswordCreds(): boolean {
   return Boolean(env("FPL_EMAIL") && env("FPL_PASSWORD"));
 }
 
 function hasSessionCookie(): boolean {
-  return Boolean(env("FPL_SESSION_COOKIE"));
+  return Boolean(resolveAuthMaterialFromEnv().cookie);
+}
+
+function hasApiToken(): boolean {
+  return Boolean(resolveAuthMaterialFromEnv().bearer);
+}
+
+function hasPrivateAuth(): boolean {
+  return hasPasswordCreds() || hasSessionCookie() || hasApiToken();
+}
+
+function applyBrowserAuthHeaders(
+  headers: Headers,
+  auth?: AuthMaterial | null,
+): void {
+  headers.set("User-Agent", UA);
+  headers.set("Accept", "application/json, text/plain, */*");
+  headers.set("Origin", FPL_ORIGIN);
+  headers.set("Referer", `${FPL_ORIGIN}/`);
+  headers.set("X-Requested-With", "XMLHttpRequest");
+  if (auth?.cookie) headers.set("Cookie", auth.cookie);
+  if (auth?.bearer) {
+    const value = `Bearer ${auth.bearer}`;
+    // Current FPL private API (PingOne): x-api-authorization.
+    headers.set("x-api-authorization", value);
+    // Also set Authorization for older/alternate gateways.
+    headers.set("Authorization", value);
+  }
 }
 
 async function fetchJson<T>(
   url: string,
-  init?: RequestInit & { cookie?: string },
+  init?: RequestInit & { auth?: AuthMaterial | null; cookie?: string },
 ): Promise<{ ok: true; data: T } | { ok: false; status: number; detail: string }> {
-  const headers = new Headers(init?.headers);
-  headers.set("User-Agent", UA);
-  headers.set("Accept", "application/json");
-  if (init?.cookie) headers.set("Cookie", init.cookie);
+  const { auth, cookie, headers: initHeaders, ...rest } = init ?? {};
+  const headers = new Headers(initHeaders);
+  const material: AuthMaterial | null =
+    auth ?? (cookie ? { cookie, bearer: null } : null);
+  applyBrowserAuthHeaders(headers, material);
   try {
-    const res = await fetch(url, { ...init, headers });
+    const res = await fetch(url, { ...rest, headers });
     if (!res.ok) {
       const body = await res.text().catch(() => "");
       return {
@@ -152,10 +313,11 @@ export async function getBootstrap(): Promise<
 
 /**
  * Attempt password login. FPL login is unofficial and may break (SSO/Cloudflare).
- * Prefer FPL_SESSION_COOKIE when password login fails. Never log password values.
+ * Prefer FPL_API_TOKEN / FPL_SESSION_COOKIE when password login fails.
+ * Never log password values.
  */
 async function loginWithPassword(): Promise<
-  { ok: true; cookie: string } | { ok: false; detail: string }
+  { ok: true; auth: AuthMaterial } | { ok: false; detail: string }
 > {
   const email = env("FPL_EMAIL");
   const password = env("FPL_PASSWORD");
@@ -166,17 +328,17 @@ async function loginWithPassword(): Promise<
     login: email,
     password,
     app: "plfpl-web",
-    redirect_uri: "https://fantasy.premierleague.com/",
+    redirect_uri: `${FPL_ORIGIN}/`,
   });
   try {
+    const headers = new Headers({
+      "Content-Type": "application/x-www-form-urlencoded",
+    });
+    applyBrowserAuthHeaders(headers, null);
     const res = await fetch(FPL_LOGIN, {
       method: "POST",
       redirect: "manual",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": UA,
-        Accept: "application/json, text/plain, */*",
-      },
+      headers,
       body,
     });
     const raw = res.headers.getSetCookie?.() ?? [];
@@ -187,10 +349,17 @@ async function loginWithPassword(): Promise<
     if (!joined) {
       return {
         ok: false,
-        detail: `login returned ${res.status} with no session cookie (SSO may block scripted login)`,
+        detail: `login returned ${res.status} with no session cookie (SSO may block scripted login; set FPL_API_TOKEN from DevTools x-api-authorization instead)`,
       };
     }
-    return { ok: true, cookie: joined };
+    const cookie = normalizeCookieHeader(joined) ?? joined;
+    return {
+      ok: true,
+      auth: {
+        cookie,
+        bearer: extractBearerFromCookie(cookie),
+      },
+    };
   } catch (err) {
     return {
       ok: false,
@@ -201,32 +370,44 @@ async function loginWithPassword(): Promise<
 
 async function resolveSession(): Promise<{
   mode: "session" | "password_login" | "mock";
-  cookie: string | null;
+  auth: AuthMaterial;
   detail: string;
 }> {
-  const cookieEnv = env("FPL_SESSION_COOKIE");
-  if (cookieEnv) {
-    return { mode: "session", cookie: cookieEnv, detail: "using FPL_SESSION_COOKIE" };
+  const fromEnv = resolveAuthMaterialFromEnv();
+  if (fromEnv.bearer || fromEnv.cookie) {
+    const parts: string[] = [];
+    if (fromEnv.bearer && env("FPL_API_TOKEN")) {
+      parts.push("FPL_API_TOKEN (x-api-authorization Bearer)");
+    } else if (fromEnv.bearer) {
+      parts.push("Bearer extracted from FPL_SESSION_COOKIE");
+    }
+    if (fromEnv.cookie) parts.push("FPL_SESSION_COOKIE");
+    return {
+      mode: "session",
+      auth: fromEnv,
+      detail: `using ${parts.join(" + ")}`,
+    };
   }
   if (hasPasswordCreds()) {
     const login = await loginWithPassword();
     if (login.ok) {
       return {
         mode: "password_login",
-        cookie: login.cookie,
+        auth: login.auth,
         detail: "logged in with FPL_EMAIL/FPL_PASSWORD",
       };
     }
     return {
       mode: "mock",
-      cookie: null,
+      auth: { cookie: null, bearer: null },
       detail: `password login failed (${login.detail})`,
     };
   }
   return {
     mode: "mock",
-    cookie: null,
-    detail: "no FPL_EMAIL/FPL_PASSWORD or FPL_SESSION_COOKIE",
+    auth: { cookie: null, bearer: null },
+    detail:
+      "no FPL_API_TOKEN / FPL_SESSION_COOKIE / FPL_EMAIL+FPL_PASSWORD",
   };
 }
 
@@ -352,7 +533,7 @@ function mockSquad(bootstrap: Bootstrap): SquadStatus {
     freeTransfers: 1,
     value: picks.reduce((s, p) => s + p.nowCost, 0) + 15,
     picks,
-    note: "Mock squad — set FPL_ENTRY_ID for public live picks, or FPL_EMAIL/FPL_PASSWORD / FPL_SESSION_COOKIE for my-team (apply needs auth).",
+    note: "Mock squad — set FPL_ENTRY_ID for public live picks, or FPL_API_TOKEN (preferred) / FPL_SESSION_COOKIE / FPL_EMAIL+FPL_PASSWORD for my-team (apply needs auth).",
   };
 }
 
@@ -480,8 +661,23 @@ async function getPublicEntrySquad(
     freeTransfers: 0,
     value,
     picks,
-    note: `${reason}; public entry + GW${picksRes.eventId} picks. ${bankNote}; free transfers unavailable via public API (shown as 0). Apply still needs session cookie or password.`,
+    note: `${reason}; public entry + GW${picksRes.eventId} picks. ${bankNote}; free transfers unavailable via public API (shown as 0). Apply still needs FPL_API_TOKEN (or session cookie/password).`,
   };
+}
+
+function myTeamAuthFailureNote(
+  status: number,
+  detail: string,
+  auth: AuthMaterial,
+): string {
+  const diag = authDiagNote(auth);
+  const hint =
+    status === 403 || status === 401
+      ? auth.bearer
+        ? " Bearer present but rejected (expired ~8h? re-copy x-api-authorization from DevTools)."
+        : " Cookie alone is often insufficient; set FPL_API_TOKEN from DevTools Request Headers `x-api-authorization` on /api/me/ or /api/my-team/ (strip optional Bearer ). /api/me/ 200 with player:null is unauthenticated."
+      : "";
+  return `my-team fetch failed (${status}): ${detail} [${diag}].${hint}`;
 }
 
 export async function getSquadStatus(): Promise<SquadStatus> {
@@ -492,13 +688,15 @@ export async function getSquadStatus(): Promise<SquadStatus> {
   let entryId = entryIdRaw ? Number(entryIdRaw) : NaN;
 
   const session = await resolveSession();
-  const hasCookie = Boolean(session.cookie) && session.mode !== "mock";
+  const hasAuth =
+    session.mode !== "mock" &&
+    Boolean(session.auth.cookie || session.auth.bearer);
 
-  if (hasCookie && session.cookie) {
+  if (hasAuth) {
     if (!Number.isFinite(entryId)) {
       const me = await fetchJson<{ player?: { entry?: number } | null }>(
         `${FPL_API}/me/`,
-        { cookie: session.cookie },
+        { auth: session.auth },
       );
       if (me.ok && me.data.player?.entry) {
         entryId = me.data.player.entry;
@@ -507,7 +705,7 @@ export async function getSquadStatus(): Promise<SquadStatus> {
     if (Number.isFinite(entryId)) {
       const team = await fetchJson<MyTeamResponse>(
         `${FPL_API}/my-team/${entryId}/`,
-        { cookie: session.cookie },
+        { auth: session.auth },
       );
       if (team.ok) {
         const current =
@@ -532,10 +730,15 @@ export async function getSquadStatus(): Promise<SquadStatus> {
         };
       }
 
+      const failNote = myTeamAuthFailureNote(
+        team.status,
+        team.detail,
+        session.auth,
+      );
       const publicSquad = await getPublicEntrySquad(
         bootstrap,
         entryId,
-        `my-team fetch failed (${team.status}): ${team.detail}`,
+        failNote,
       );
       if (publicSquad) return publicSquad;
 
@@ -543,16 +746,16 @@ export async function getSquadStatus(): Promise<SquadStatus> {
       return {
         ...squad,
         entryId,
-        note: `my-team fetch failed (${team.status}): ${team.detail}. Public entry fallback also failed; using mock.`,
+        note: `${failNote} Public entry fallback also failed; using mock.`,
       };
     }
   }
 
   if (Number.isFinite(entryId)) {
-    const reason = hasCookie
-      ? `${session.detail}; could not resolve entry for my-team`
+    const reason = hasAuth
+      ? `${session.detail}; could not resolve entry for my-team (${authDiagNote(session.auth)})`
       : session.mode === "mock"
-        ? "no usable FPL session cookie"
+        ? "no usable FPL auth (FPL_API_TOKEN or FPL_SESSION_COOKIE)"
         : session.detail;
     const publicSquad = await getPublicEntrySquad(bootstrap, entryId, reason);
     if (publicSquad) return publicSquad;
@@ -567,7 +770,7 @@ export async function getSquadStatus(): Promise<SquadStatus> {
   const squad = mockSquad(bootstrap);
   return {
     ...squad,
-    note: `${session.detail} Set FPL_ENTRY_ID for public live squad without a cookie.`,
+    note: `${session.detail} Set FPL_ENTRY_ID for public live squad without auth.`,
   };
 }
 
@@ -667,16 +870,19 @@ export async function applyMyTeam(payload: ApplyPayload): Promise<{
   detail: string;
   httpStatus: number | null;
 }> {
-  if (!hasPasswordCreds() && !hasSessionCookie()) {
+  if (!hasPrivateAuth()) {
     return {
       applied: false,
       detail:
-        "No FPL credentials configured. Proposal stays pending; configure secrets outside chat, then re-approve.",
+        "No FPL credentials configured. Proposal stays pending; configure FPL_API_TOKEN (preferred) or FPL_SESSION_COOKIE outside chat, then re-approve.",
       httpStatus: null,
     };
   }
   const session = await resolveSession();
-  if (!session.cookie || session.mode === "mock") {
+  if (
+    session.mode === "mock" ||
+    (!session.auth.cookie && !session.auth.bearer)
+  ) {
     return {
       applied: false,
       detail: `Cannot apply: ${session.detail}`,
@@ -701,21 +907,24 @@ export async function applyMyTeam(payload: ApplyPayload): Promise<{
   };
 
   try {
+    const headers = new Headers({
+      "Content-Type": "application/json",
+    });
+    applyBrowserAuthHeaders(headers, session.auth);
     const res = await fetch(`${FPL_API}/my-team/${entryId}/`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        "User-Agent": UA,
-        Cookie: session.cookie,
-      },
+      headers,
       body: JSON.stringify(body),
     });
     if (!res.ok) {
       const text = await res.text().catch(() => "");
+      const diag =
+        res.status === 401 || res.status === 403
+          ? ` [${authDiagNote(session.auth)}]`
+          : "";
       return {
         applied: false,
-        detail: `FPL POST my-team failed (${res.status}): ${text.slice(0, 240)}`,
+        detail: `FPL POST my-team failed (${res.status}): ${text.slice(0, 240)}${diag}`,
         httpStatus: res.status,
       };
     }
