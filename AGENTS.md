@@ -26,13 +26,16 @@ Run the CLI under Node, never Bun.
 
 ## FPL auth (secrets — never paste into chat)
 
-- Public: `GET https://fantasy.premierleague.com/api/bootstrap-static/` and
-  `/api/fixtures/`.
+- Public: `GET https://fantasy.premierleague.com/api/bootstrap-static/`,
+  `/api/fixtures/`, `/api/entry/{entryId}/`, and
+  `/api/entry/{entryId}/event/{eventId}/picks/`.
 - Private squad: `GET /api/my-team/{entryId}/` needs a session cookie.
-- Env: `FPL_EMAIL` + `FPL_PASSWORD` (optional `FPL_ENTRY_ID`,
-  `FPL_SESSION_COOKIE`). Login is attempted against
+- Env: `FPL_ENTRY_ID` alone is enough to **view** the real squad via public
+  entry/picks (`source: public_entry`). `FPL_EMAIL` + `FPL_PASSWORD` or
+  `FPL_SESSION_COOKIE` still preferred for my-team (bank/FT accurate) and
+  **required to apply**. Login is attempted against
   `users.premierleague.com/accounts/login/`; if SSO blocks it, set
-  `FPL_SESSION_COOKIE` instead. Missing creds → mock squad for propose/read.
+  `FPL_SESSION_COOKIE` instead. Missing entry id and creds → mock squad.
 - Apply writes require an approval token from `proposeWeeklyChanges` plus
   explicit user confirmation. Schedule fires are propose-only.
 - Weekly cron: `0 22 * * 4` (Thu 22:00 UTC ≈ 5pm America/Nassau on EST).

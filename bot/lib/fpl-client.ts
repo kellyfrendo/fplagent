@@ -2,15 +2,19 @@
  * FPL HTTP client (unofficial fantasy.premierleague.com API).
  *
  * Auth approach (prefer HTTP over browser automation):
- * - Public reads: GET /api/bootstrap-static/, GET /api/fixtures/
+ * - Public reads: GET /api/bootstrap-static/, GET /api/fixtures/,
+ *   GET /api/entry/{entryId}/, GET /api/entry/{entryId}/event/{eventId}/picks/
  * - Private squad: GET /api/my-team/{entryId}/ needs a logged-in session cookie
  * - Credentials: FPL_EMAIL + FPL_PASSWORD (optional FPL_ENTRY_ID, FPL_SESSION_COOKIE)
  * - Login attempt: POST users.premierleague.com/accounts/login/ then reuse cookies
- * - When credentials are missing or login fails, tools return a mock squad so
- *   local propose/read paths still work. Never prompt the user to paste a password.
+ * - Squad read: prefer my-team when a session cookie works; otherwise if
+ *   FPL_ENTRY_ID is set, build SquadStatus from public entry + event picks
+ *   (source "public_entry"). Mock only when that path is also unavailable.
+ * - Never prompt the user to paste a password.
  *
  * Writes (apply): POST /api/my-team/{entryId}/ only after an explicit approval
- * token match. Eval sessions and missing credentials never hit the network write.
+ * token match. Apply still needs real auth (session cookie or password login).
+ * Eval sessions and missing credentials never hit the network write.
  */
 
 import { randomUUID } from "node:crypto";
@@ -61,6 +65,31 @@ type MyTeamResponse = {
     multiplier: number;
   }>;
   transfers: { bank: number; limit: number; made: number };
+};
+
+type PublicEntryResponse = {
+  id: number;
+  name: string | null;
+  player_first_name?: string | null;
+  player_last_name?: string | null;
+  current_event?: number | null;
+  last_deadline_bank?: number | null;
+  last_deadline_value?: number | null;
+};
+
+type PublicPicksResponse = {
+  picks: Array<{
+    element: number;
+    position: number;
+    is_captain: boolean;
+    is_vice_captain: boolean;
+    multiplier: number;
+  }>;
+  entry_history?: {
+    bank?: number | null;
+    value?: number | null;
+    event?: number | null;
+  } | null;
 };
 
 function env(name: string): string | undefined {
@@ -191,14 +220,13 @@ async function resolveSession(): Promise<{
     return {
       mode: "mock",
       cookie: null,
-      detail: `password login failed (${login.detail}); using mock squad`,
+      detail: `password login failed (${login.detail})`,
     };
   }
   return {
     mode: "mock",
     cookie: null,
-    detail:
-      "no FPL_EMAIL/FPL_PASSWORD or FPL_SESSION_COOKIE; using mock squad for local/propose-only work",
+    detail: "no FPL_EMAIL/FPL_PASSWORD or FPL_SESSION_COOKIE",
   };
 }
 
@@ -324,58 +352,22 @@ function mockSquad(bootstrap: Bootstrap): SquadStatus {
     freeTransfers: 1,
     value: picks.reduce((s, p) => s + p.nowCost, 0) + 15,
     picks,
-    note: "Mock squad — set FPL_EMAIL/FPL_PASSWORD (and FPL_ENTRY_ID) or FPL_SESSION_COOKIE for live my-team.",
+    note: "Mock squad — set FPL_ENTRY_ID for public live picks, or FPL_EMAIL/FPL_PASSWORD / FPL_SESSION_COOKIE for my-team (apply needs auth).",
   };
 }
 
-export async function getSquadStatus(): Promise<SquadStatus> {
-  const boot = await getBootstrap();
-  if (!boot.ok) {
-    return mockSquad(mockBootstrap());
-  }
-  const session = await resolveSession();
-  if (session.mode === "mock" || !session.cookie) {
-    const squad = mockSquad(boot.data);
-    return { ...squad, note: session.detail };
-  }
-
-  const entryIdRaw = env("FPL_ENTRY_ID");
-  let entryId = entryIdRaw ? Number(entryIdRaw) : NaN;
-  if (!Number.isFinite(entryId)) {
-    const me = await fetchJson<{ player?: { entry?: number } | null }>(
-      `${FPL_API}/me/`,
-      { cookie: session.cookie },
-    );
-    if (me.ok && me.data.player?.entry) {
-      entryId = me.data.player.entry;
-    }
-  }
-  if (!Number.isFinite(entryId)) {
-    const squad = mockSquad(boot.data);
-    return {
-      ...squad,
-      note: `${session.detail}; could not resolve FPL_ENTRY_ID — set it explicitly.`,
-    };
-  }
-
-  const team = await fetchJson<MyTeamResponse>(`${FPL_API}/my-team/${entryId}/`, {
-    cookie: session.cookie,
-  });
-  if (!team.ok) {
-    const squad = mockSquad(boot.data);
-    return {
-      ...squad,
-      entryId,
-      note: `my-team fetch failed (${team.status}): ${team.detail}. Falling back to mock.`,
-    };
-  }
-
-  const byId = new Map(boot.data.elements.map((e) => [e.id, e]));
-  const current =
-    boot.data.events.find((e) => e.is_current) ??
-    boot.data.events.find((e) => e.is_next) ??
-    null;
-  const picks: SquadPlayer[] = team.data.picks.map((p) => {
+function mapPicksToSquadPlayers(
+  bootstrap: Bootstrap,
+  picks: Array<{
+    element: number;
+    position: number;
+    is_captain: boolean;
+    is_vice_captain: boolean;
+    multiplier: number;
+  }>,
+): SquadPlayer[] {
+  const byId = new Map(bootstrap.elements.map((e) => [e.id, e]));
+  return picks.map((p) => {
     const el = byId.get(p.element);
     return {
       elementId: p.element,
@@ -391,17 +383,191 @@ export async function getSquadStatus(): Promise<SquadStatus> {
       positionInSquad: p.position,
     };
   });
+}
+
+/**
+ * Public (no-cookie) squad via entry + event picks.
+ * Bank may come from entry_history / last_deadline_bank; free transfers are
+ * not exposed on public picks, so FT is reported as 0 with a note.
+ */
+async function getPublicEntrySquad(
+  bootstrap: Bootstrap,
+  entryId: number,
+  reason: string,
+): Promise<SquadStatus | null> {
+  const entryRes = await fetchJson<PublicEntryResponse>(
+    `${FPL_API}/entry/${entryId}/`,
+  );
+  if (!entryRes.ok) {
+    return null;
+  }
+
+  const current =
+    bootstrap.events.find((e) => e.is_current) ?? null;
+  const next = bootstrap.events.find((e) => e.is_next) ?? null;
+  const eventCandidates = [
+    current?.id,
+    next?.id,
+    entryRes.data.current_event ?? undefined,
+  ].filter((id): id is number => typeof id === "number" && Number.isFinite(id));
+
+  let picksRes:
+    | { ok: true; data: PublicPicksResponse; eventId: number }
+    | { ok: false; detail: string } = {
+    ok: false,
+    detail: "no event id for public picks",
+  };
+  const tried = new Set<number>();
+  for (const eventId of eventCandidates) {
+    if (tried.has(eventId)) continue;
+    tried.add(eventId);
+    const res = await fetchJson<PublicPicksResponse>(
+      `${FPL_API}/entry/${entryId}/event/${eventId}/picks/`,
+    );
+    if (res.ok && Array.isArray(res.data.picks) && res.data.picks.length > 0) {
+      picksRes = { ok: true, data: res.data, eventId };
+      break;
+    }
+    picksRes = {
+      ok: false,
+      detail: res.ok
+        ? `event ${eventId} picks empty`
+        : `event ${eventId} picks failed (${res.status}): ${res.detail}`,
+    };
+  }
+  if (!picksRes.ok) {
+    return null;
+  }
+
+  const picks = mapPicksToSquadPlayers(bootstrap, picksRes.data.picks);
+  const history = picksRes.data.entry_history;
+  const bank =
+    typeof history?.bank === "number"
+      ? history.bank
+      : typeof entryRes.data.last_deadline_bank === "number"
+        ? entryRes.data.last_deadline_bank
+        : 0;
+  const valueFromHistory =
+    typeof history?.value === "number"
+      ? history.value
+      : typeof entryRes.data.last_deadline_value === "number"
+        ? entryRes.data.last_deadline_value
+        : null;
+  const value =
+    valueFromHistory ??
+    picks.reduce((s, p) => s + p.nowCost, 0) + bank;
+
+  const teamName =
+    (entryRes.data.name && entryRes.data.name.trim()) ||
+    [entryRes.data.player_first_name, entryRes.data.player_last_name]
+      .filter(Boolean)
+      .join(" ")
+      .trim() ||
+    "Kelly Frendo";
+
+  const bankNote =
+    typeof history?.bank === "number" ||
+    typeof entryRes.data.last_deadline_bank === "number"
+      ? "bank from public entry/picks (may lag vs my-team)"
+      : "bank unavailable on public picks (shown as 0)";
 
   return {
-    source: session.mode,
+    source: "public_entry",
     entryId,
-    teamName: "Kelly Frendo",
-    gameweek: current?.id ?? null,
-    bank: team.data.transfers.bank,
-    freeTransfers: Math.max(0, team.data.transfers.limit - team.data.transfers.made),
-    value: picks.reduce((s, p) => s + p.nowCost, 0) + team.data.transfers.bank,
+    teamName,
+    gameweek: picksRes.eventId,
+    bank,
+    freeTransfers: 0,
+    value,
     picks,
-    note: session.detail,
+    note: `${reason}; public entry + GW${picksRes.eventId} picks. ${bankNote}; free transfers unavailable via public API (shown as 0). Apply still needs session cookie or password.`,
+  };
+}
+
+export async function getSquadStatus(): Promise<SquadStatus> {
+  const boot = await getBootstrap();
+  const bootstrap = boot.ok ? boot.data : mockBootstrap();
+
+  const entryIdRaw = env("FPL_ENTRY_ID");
+  let entryId = entryIdRaw ? Number(entryIdRaw) : NaN;
+
+  const session = await resolveSession();
+  const hasCookie = Boolean(session.cookie) && session.mode !== "mock";
+
+  if (hasCookie && session.cookie) {
+    if (!Number.isFinite(entryId)) {
+      const me = await fetchJson<{ player?: { entry?: number } | null }>(
+        `${FPL_API}/me/`,
+        { cookie: session.cookie },
+      );
+      if (me.ok && me.data.player?.entry) {
+        entryId = me.data.player.entry;
+      }
+    }
+    if (Number.isFinite(entryId)) {
+      const team = await fetchJson<MyTeamResponse>(
+        `${FPL_API}/my-team/${entryId}/`,
+        { cookie: session.cookie },
+      );
+      if (team.ok) {
+        const current =
+          bootstrap.events.find((e) => e.is_current) ??
+          bootstrap.events.find((e) => e.is_next) ??
+          null;
+        const picks = mapPicksToSquadPlayers(bootstrap, team.data.picks);
+        return {
+          source: session.mode,
+          entryId,
+          teamName: "Kelly Frendo",
+          gameweek: current?.id ?? null,
+          bank: team.data.transfers.bank,
+          freeTransfers: Math.max(
+            0,
+            team.data.transfers.limit - team.data.transfers.made,
+          ),
+          value:
+            picks.reduce((s, p) => s + p.nowCost, 0) + team.data.transfers.bank,
+          picks,
+          note: session.detail,
+        };
+      }
+
+      const publicSquad = await getPublicEntrySquad(
+        bootstrap,
+        entryId,
+        `my-team fetch failed (${team.status}): ${team.detail}`,
+      );
+      if (publicSquad) return publicSquad;
+
+      const squad = mockSquad(bootstrap);
+      return {
+        ...squad,
+        entryId,
+        note: `my-team fetch failed (${team.status}): ${team.detail}. Public entry fallback also failed; using mock.`,
+      };
+    }
+  }
+
+  if (Number.isFinite(entryId)) {
+    const reason = hasCookie
+      ? `${session.detail}; could not resolve entry for my-team`
+      : session.mode === "mock"
+        ? "no usable FPL session cookie"
+        : session.detail;
+    const publicSquad = await getPublicEntrySquad(bootstrap, entryId, reason);
+    if (publicSquad) return publicSquad;
+    const squad = mockSquad(bootstrap);
+    return {
+      ...squad,
+      entryId,
+      note: `${reason}; public entry/picks also failed — using mock.`,
+    };
+  }
+
+  const squad = mockSquad(bootstrap);
+  return {
+    ...squad,
+    note: `${session.detail} Set FPL_ENTRY_ID for public live squad without a cookie.`,
   };
 }
 
