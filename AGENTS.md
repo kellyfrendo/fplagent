@@ -29,13 +29,28 @@ Run the CLI under Node, never Bun.
 - Public: `GET https://fantasy.premierleague.com/api/bootstrap-static/`,
   `/api/fixtures/`, `/api/entry/{entryId}/`, and
   `/api/entry/{entryId}/event/{eventId}/picks/`.
-- Private squad: `GET /api/my-team/{entryId}/` needs a session cookie.
-- Env: `FPL_ENTRY_ID` alone is enough to **view** the real squad via public
-  entry/picks (`source: public_entry`). `FPL_EMAIL` + `FPL_PASSWORD` or
-  `FPL_SESSION_COOKIE` still preferred for my-team (bank/FT accurate) and
-  **required to apply**. Login is attempted against
-  `users.premierleague.com/accounts/login/`; if SSO blocks it, set
-  `FPL_SESSION_COOKIE` instead. Missing entry id and creds → mock squad.
+- Private squad: `GET /api/my-team/{entryId}/` needs auth. Current FPL
+  expects `x-api-authorization: Bearer <JWT>` (PingOne). Cookie-only
+  often returns 403 `Authentication credentials were not provided.`
+  Note: `GET /api/me/` returns **200** even when logged out (`player: null`)
+  — that is not proof the Cookie works.
+- Env:
+  - `FPL_ENTRY_ID` alone → **view** real squad via public entry/picks
+    (`source: public_entry`).
+  - **Preferred for my-team / apply:** `FPL_API_TOKEN` = JWT from Chrome
+    DevTools → Network → `/api/me/` or `/api/my-team/...` → Request
+    Headers → `x-api-authorization` (strip optional `Bearer `). ~8h TTL.
+  - `FPL_SESSION_COOKIE` = Cookie header value (quotes / `Cookie:` prefix
+    stripped). Useful cookie names when copying: `pl_profile`,
+    `pl_session`, `sessionid`, `csrftoken`, `global_sso_id`. A bare JWT
+    pasted here is also accepted as bearer. Prefer values that include
+    `pl_` / `session`.
+  - `FPL_EMAIL` + `FPL_PASSWORD` fallback (often SSO-blocked).
+- Host sends browser-like headers (`Origin`, `Referer`, `Accept`,
+  `X-Requested-With`) plus Cookie and/or `x-api-authorization` +
+  `Authorization`. On my-team 403 with a cookie set, `getSquad` notes
+  include safe diagnostics (lengths / `session`/`pl_` substrings) — never
+  the secret itself.
 - Apply writes require an approval token from `proposeWeeklyChanges` plus
   explicit user confirmation. Schedule fires are propose-only.
 - Weekly cron: `0 22 * * 4` (Thu 22:00 UTC ≈ 5pm America/Nassau on EST).
@@ -47,7 +62,7 @@ Run the CLI under Node, never Bun.
   evidence seeding, and side-effect gates.
 - Add npm deps on a first cut. Stick to what `@grok/agent-sdk` already ships.
 - Point `serve` at a parent folder during bring-up. It mounts every sibling.
-- Ask the user to paste `FPL_PASSWORD` or session cookies into chat.
+- Ask the user to paste `FPL_PASSWORD`, session cookies, or API tokens into chat.
 
 ## Pointers
 

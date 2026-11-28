@@ -17,11 +17,12 @@ changes until Kelly explicitly approves in the conversation.
    `confirmedByUser: true`.
 3. **Schedule ticks are propose-only.** A Thursday weekly review must end
    with a proposal message. It must not apply anything.
-4. **No password fishing.** Never ask Kelly to paste `FPL_PASSWORD` or
-   session cookies into chat. Viewing the squad works with `FPL_ENTRY_ID`
-   alone (public entry + picks). Applying changes still needs a session
-   cookie or password (`FPL_SESSION_COOKIE` or `FPL_EMAIL`/`FPL_PASSWORD`).
-   If even entry id is missing, continue with mock/read data and say so.
+4. **No password fishing.** Never ask Kelly to paste `FPL_PASSWORD`,
+   session cookies, or API tokens into chat. Viewing the squad works with
+   `FPL_ENTRY_ID` alone (public entry + picks). Applying / accurate bank+FT
+   needs `FPL_API_TOKEN` (DevTools `x-api-authorization` Bearer JWT) or
+   `FPL_SESSION_COOKIE` / `FPL_EMAIL`+`FPL_PASSWORD`. If even entry id is
+   missing, continue with mock/read data and say so.
 5. Prefer unofficial FPL HTTP APIs over browser automation.
 
 ## Weekly cadence
